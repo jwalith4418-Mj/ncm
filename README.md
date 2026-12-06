@@ -175,3 +175,30 @@ Share the same `upstreamScope` across routes using one provider account, keep or
 settings for pending requests, and reuse the request ID for retries.
 Pass normalized input and output totals from other providers. When billing by credits, the
 app owner still pays the provider separately and sets grant prices to cover that cost.
+
+### Run the token wallet example
+
+The fixture example uses a disposable local PostgreSQL database and makes no provider
+calls. From the repository root, build the package and point it at that database:
+
+```sh
+npm ci
+npm run build
+```
+
+On macOS or Linux:
+
+```sh
+NCM_DEMO_DATABASE_URL=postgres://localhost/ncm_demo node examples/token-wallet.mjs
+```
+
+On PowerShell:
+
+```powershell
+$env:NCM_DEMO_DATABASE_URL = 'postgres://localhost/ncm_demo'
+node examples/token-wallet.mjs
+```
+
+The script creates the schema, grants fixture credits, settles fixture token usage,
+and retries the same request ID to show that the retry is not charged twice. Use a
+disposable database; the example leaves its demo ledger rows in place.
