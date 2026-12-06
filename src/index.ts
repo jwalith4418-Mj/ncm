@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 type Row = Record<string, unknown>;
 export interface PgClient {
   query(sql: string, args?: string[]): Promise<{rows: Row[]}>;
@@ -18,7 +19,7 @@ const MAX = 9223372036854775807n;
 const UNIT = 1000000000n;
 const BPS = 10000n;
 function amount(n: bigint) {
-  if (typeof n !== 'bigint' || n < 0n || n > MAX) fail('INVALID_AMOUNT','Expected nonnegative bigint nanodollars within PostgreSQL bigint range');
+  if (typeof n !== 'bigint' || n < 0n || n > MAX) fail('INVALID_AMOUNT','Expected nonnegative bigint units within PostgreSQL bigint range');
   return n;
 }
 function identifier(s: string) {
@@ -70,10 +71,14 @@ function balanceOf(row?: Row): Balance {
   return {balance, reserved, available: balance - reserved};
 }
 
-export class Credits {
+const dollars = Object.freeze({wallets:'ai_credit_wallets',topups:'ai_credit_topups',requests:'ai_credit_requests'} as const);
+const tokens = Object.freeze({wallets:'ai_token_wallets',topups:'ai_token_grants',requests:'ai_token_requests'} as const);
+class Ledger {
   readonly markupBps: number;
-  constructor(private readonly pool: PgPool, options: {markupBps?: number} = {}) {
-    this.markupBps = markup(options.markupBps ?? 1000);
+  readonly #tables: typeof dollars | typeof tokens;
+  constructor(private readonly pool: PgPool, tables: typeof dollars | typeof tokens, markupBps: number) {
+    this.#tables = tables;
+    this.markupBps = markup(markupBps);
   }
   quote(providerCost: bigint) { return price(providerCost, this.markupBps); }
 
@@ -83,8 +88,8 @@ export class Credits {
     let discard = false;
     try {
       await db.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-      await db.query('INSERT INTO ai_credit_wallets(user_id) VALUES ($1) ON CONFLICT DO NOTHING',[userId]);
-      const {rows} = await db.query('SELECT balance, held FROM ai_credit_wallets WHERE user_id=$1 FOR UPDATE',[userId]);
+      await db.query(`INSERT INTO ${this.#tables.wallets}(user_id) VALUES ($1) ON CONFLICT DO NOTHING`,[userId]);
+      const {rows} = await db.query(`SELECT balance, held FROM ${this.#tables.wallets} WHERE user_id=$1 FOR UPDATE`,[userId]);
       const result = await work(db,balanceOf(rows[0]));
       await db.query('COMMIT');
       return result;
@@ -100,7 +105,7 @@ export class Credits {
   }
 
   balance(userId: string): Promise<Balance> {
-    return this.read(async db => balanceOf((await db.query('SELECT balance, held FROM ai_credit_wallets WHERE user_id=$1',[identifier(userId)])).rows[0]));
+    return this.read(async db => balanceOf((await db.query(`SELECT balance, held FROM ${this.#tables.wallets} WHERE user_id=$1`,[identifier(userId)])).rows[0]));
   }
 
   /** Call only from trusted server code after verifying payment status and amount. */
@@ -108,13 +113,13 @@ export class Credits {
     identifier(paymentRef);
     if (amount(units) === 0n) fail('INVALID_AMOUNT','Top-up must be greater than zero');
     return this.tx(userId, async db => {
-      const {rows} = await db.query('INSERT INTO ai_credit_topups(payment_ref,user_id,amount) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING payment_ref',[paymentRef,userId,txt(units)]);
+      const {rows} = await db.query(`INSERT INTO ${this.#tables.topups}(payment_ref,user_id,amount) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING payment_ref`,[paymentRef,userId,txt(units)]);
       if (!rows.length) {
-        const existing = (await db.query('SELECT user_id,amount FROM ai_credit_topups WHERE payment_ref=$1',[paymentRef])).rows[0];
+        const existing = (await db.query(`SELECT user_id,amount FROM ${this.#tables.topups} WHERE payment_ref=$1`,[paymentRef])).rows[0];
         if (!existing || existing.user_id !== userId || big(existing.amount) !== units) fail('ID_CONFLICT','Payment ID has different recorded details');
         return {applied:false};
       }
-      await db.query('UPDATE ai_credit_wallets SET balance=balance+$2::bigint WHERE user_id=$1',[userId,txt(units)]);
+      await db.query(`UPDATE ${this.#tables.wallets} SET balance=balance+$2::bigint WHERE user_id=$1`,[userId,txt(units)]);
       return {applied:true};
     });
   }
@@ -133,9 +138,9 @@ export class Credits {
       }
       if (wallet.available < hold) fail('INSUFFICIENT_CREDITS','Not enough available credits');
       const {rows} = billingKey === undefined
-        ? await db.query('INSERT INTO ai_credit_requests(user_id,request_id,reserved,markup_bps) VALUES ($1,$2,$3,$4) RETURNING *',[userId,requestId,txt(hold),txt(this.markupBps)])
-        : await db.query('INSERT INTO ai_credit_requests(user_id,request_id,reserved,markup_bps,billing_key) VALUES ($1,$2,$3,$4,$5) RETURNING *',[userId,requestId,txt(hold),txt(this.markupBps),billingKey]);
-      await db.query('UPDATE ai_credit_wallets SET held=held+$2::bigint WHERE user_id=$1',[userId,txt(hold)]);
+        ? await db.query(`INSERT INTO ${this.#tables.requests}(user_id,request_id,reserved,markup_bps) VALUES ($1,$2,$3,$4) RETURNING *`,[userId,requestId,txt(hold),txt(this.markupBps)])
+        : await db.query(`INSERT INTO ${this.#tables.requests}(user_id,request_id,reserved,markup_bps,billing_key) VALUES ($1,$2,$3,$4,$5) RETURNING *`,[userId,requestId,txt(hold),txt(this.markupBps),billingKey]);
+      await db.query(`UPDATE ${this.#tables.wallets} SET held=held+$2::bigint WHERE user_id=$1`,[userId,txt(hold)]);
       return {accepted:true, request:state(rows[0])};
     });
   }
@@ -146,11 +151,11 @@ export class Credits {
 
   listPending(limit = 100) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) fail('INVALID_LIMIT','Expected a limit between 1 and 1000');
-    return this.read(async db => (await db.query("SELECT * FROM ai_credit_requests WHERE status='pending' ORDER BY created_at,user_id,request_id LIMIT $1",[txt(limit)])).rows.map(state));
+    return this.read(async db => (await db.query(`SELECT * FROM ${this.#tables.requests} WHERE status='pending' ORDER BY created_at,user_id,request_id LIMIT $1`,[txt(limit)])).rows.map(state));
   }
 
   private async lookup(db: PgClient,userId:string,requestId:string) {
-    const {rows} = await db.query('SELECT * FROM ai_credit_requests WHERE user_id=$1 AND request_id=$2',[userId,requestId]);
+    const {rows} = await db.query(`SELECT * FROM ${this.#tables.requests} WHERE user_id=$1 AND request_id=$2`,[userId,requestId]);
     return rows[0] ? state(rows[0]) : null;
   }
   private async require(db:PgClient,userId:string,requestId:string) {
@@ -162,8 +167,8 @@ export class Credits {
     if (req.providerRef && (!upstreamId || req.upstreamId)) return req;
     try {
       const {rows} = upstreamId === undefined
-        ? await db.query('UPDATE ai_credit_requests SET provider_ref=$3 WHERE user_id=$1 AND request_id=$2 RETURNING *',[req.userId,req.requestId,providerRef])
-        : await db.query('UPDATE ai_credit_requests SET provider_ref=$3,upstream_id=$4 WHERE user_id=$1 AND request_id=$2 RETURNING *',[req.userId,req.requestId,providerRef,upstreamId]);
+        ? await db.query(`UPDATE ${this.#tables.requests} SET provider_ref=$3 WHERE user_id=$1 AND request_id=$2 RETURNING *`,[req.userId,req.requestId,providerRef])
+        : await db.query(`UPDATE ${this.#tables.requests} SET provider_ref=$3,upstream_id=$4 WHERE user_id=$1 AND request_id=$2 RETURNING *`,[req.userId,req.requestId,providerRef,upstreamId]);
       return state(rows[0]);
     } catch(e) {
       if ((e as {code?:string})?.code === '23505') fail('ID_CONFLICT','Generation ID is already assigned to another request');
@@ -193,8 +198,8 @@ export class Credits {
         return req;
       }
       const charge = price(providerCost,req.markupBps);
-      const {rows} = await db.query("UPDATE ai_credit_requests SET status='settled',provider_cost=$3,charge=$4,finished_at=now() WHERE user_id=$1 AND request_id=$2 RETURNING *",[userId,requestId,txt(providerCost),txt(charge)]);
-      await db.query('UPDATE ai_credit_wallets SET balance=balance-$2::bigint,held=held-$3::bigint WHERE user_id=$1',[userId,txt(charge),txt(req.reserved)]);
+      const {rows} = await db.query(`UPDATE ${this.#tables.requests} SET status='settled',provider_cost=$3,charge=$4,finished_at=now() WHERE user_id=$1 AND request_id=$2 RETURNING *`,[userId,requestId,txt(providerCost),txt(charge)]);
+      await db.query(`UPDATE ${this.#tables.wallets} SET balance=balance-$2::bigint,held=held-$3::bigint WHERE user_id=$1`,[userId,txt(charge),txt(req.reserved)]);
       return state(rows[0]);
     });
   }
@@ -206,10 +211,94 @@ export class Credits {
       const req = await this.require(db,userId,requestId);
       if (req.status === 'settled' || req.providerRef) fail('POSSIBLY_BILLED','A submitted generation must be reconciled');
       if (req.status === 'released') return req;
-      const {rows} = await db.query("UPDATE ai_credit_requests SET status='released',finished_at=now() WHERE user_id=$1 AND request_id=$2 RETURNING *",[userId,requestId]);
-      await db.query('UPDATE ai_credit_wallets SET held=held-$2::bigint WHERE user_id=$1',[userId,txt(req.reserved)]);
+      const {rows} = await db.query(`UPDATE ${this.#tables.requests} SET status='released',finished_at=now() WHERE user_id=$1 AND request_id=$2 RETURNING *`,[userId,requestId]);
+      await db.query(`UPDATE ${this.#tables.wallets} SET held=held-$2::bigint WHERE user_id=$1`,[userId,txt(req.reserved)]);
       return state(rows[0]);
     });
+  }
+}
+
+/** USD-backed ledger. The original API and tables remain unchanged. */
+export class Credits extends Ledger {
+  constructor(pool: PgPool, options: {markupBps?: number} = {}) {
+    super(pool, dollars, options.markupBps ?? 1000);
+  }
+}
+
+export type TokenUsage = Readonly<{inputTokens: number; outputTokens: number}>;
+export type TokenCreditOptions = Readonly<{
+  /** A stable server-defined name for this provider/account/model route. */
+  route: string;
+  /** Use the same provider/account scope for every route sharing upstream IDs. Defaults to route. */
+  upstreamScope?: string;
+  /** Limits must also be enforced on the upstream request. */
+  maxInputTokens: number;
+  maxOutputTokens: number;
+  inputCreditsPerToken?: bigint;
+  outputCreditsPerToken?: bigint;
+  markupBps?: number;
+}>;
+export type TokenRequestState = Omit<RequestState,'providerCost'> & {baseCredits: bigint | null};
+function tokenState({providerCost,...rest}:RequestState):TokenRequestState {
+  return {...rest,baseCredits:providerCost};
+}
+function tokenCount(value: number) {
+  if (!Number.isSafeInteger(value) || value < 0) return fail('INVALID_USAGE','Expected a nonnegative integer token count');
+  return value;
+}
+const digest = (s:string)=>createHash('sha256').update(s).digest('hex');
+
+/** Independent, non-dollar credit wallets; accept usage only from trusted server-side sources. */
+export class TokenCredits {
+  #ledger: Ledger;
+  #weights: readonly [bigint,bigint];
+  #limits: TokenUsage;
+  #key: string;
+  #scope: string;
+  #hold: bigint;
+  constructor(pool:PgPool, options:TokenCreditOptions) {
+    const route=identifier(options.route), scope=identifier(options.upstreamScope ?? route);
+    this.#limits={inputTokens:tokenCount(options.maxInputTokens),outputTokens:tokenCount(options.maxOutputTokens)};
+    this.#weights=[amount(options.inputCreditsPerToken ?? 1n),amount(options.outputCreditsPerToken ?? 1n)];
+    const bps=markup(options.markupBps ?? 0);
+    this.#ledger=new Ledger(pool,tokens,bps);
+    this.#hold=this.#base(this.#limits);
+    if(this.#ledger.quote(this.#hold)===0n) fail('INVALID_AMOUNT','Token policy requires a positive hold');
+    this.#scope='token:'+digest(scope);
+    this.#key='tokens-v1:'+digest(JSON.stringify([route,scope,this.#limits,this.#weights.map(String),bps]));
+  }
+  #base(usage:TokenUsage) {
+    const input=tokenCount(usage?.inputTokens), output=tokenCount(usage?.outputTokens);
+    if(input>this.#limits.inputTokens || output>this.#limits.outputTokens) fail('USAGE_OUT_OF_BOUNDS','Reported usage exceeds the reserved token limits');
+    return amount(BigInt(input)*this.#weights[0]+BigInt(output)*this.#weights[1]);
+  }
+  #ref(upstreamId:string) { return this.#scope+':'+digest(identifier(upstreamId)); }
+  /** Credits deducted for the provided token counts under this route. */
+  quote(usage:TokenUsage) { return this.#ledger.quote(this.#base(usage)); }
+  balance(userId:string) { return this.#ledger.balance(userId); }
+  /** Idempotent grant from a verified payment, subscription renewal, or promotion. */
+  grant(userId:string, grantRef:string, credits:bigint) { return this.#ledger.credit(userId,grantRef,credits); }
+  async begin(userId:string, requestId:string) {
+    const hold=await this.#ledger.reserve(userId,requestId,this.#hold,this.#key);
+    return {...hold,request:tokenState(hold.request)};
+  }
+  /** Store an upstream ID while waiting for final usage on streaming or delayed requests. */
+  async track(userId:string,requestId:string,upstreamId:string) {
+    return tokenState(await this.#ledger.attachGeneration(userId,requestId,this.#ref(upstreamId),{billingKey:this.#key,upstreamId}));
+  }
+  async complete(userId:string, requestId:string, upstreamId:string, usage:TokenUsage) {
+    // Bind the upstream ID even if usage is not yet usable, so this request cannot be released as uncharged.
+    await this.track(userId,requestId,upstreamId);
+    return tokenState(await this.#ledger.settle(userId,requestId,this.#ref(upstreamId),this.#base(usage),{billingKey:this.#key,upstreamId}));
+  }
+  async getRequest(userId:string, requestId:string) {
+    const value=await this.#ledger.getRequest(userId,requestId);
+    return value ? tokenState(value) : null;
+  }
+  async listPending(limit?:number) { return (await this.#ledger.listPending(limit)).map(tokenState); }
+  /** Only when you know the request will not be charged. */
+  async releaseUncharged(userId:string,requestId:string) {
+    return tokenState(await this.#ledger.releaseUncharged(userId,requestId));
   }
 }
 

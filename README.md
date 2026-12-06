@@ -1,17 +1,34 @@
-# Nuratix AI Credits 0.2
+# NCM · Nuratix Credit Manager
 
 Server-only TypeScript/Node.js billing for an existing AI app. Postgres holds the wallet and transaction history. A dependency-free Rust compiler checks your rate rules and emits deterministic JSON at build time. npm consumers do **not** install Rust, Next.js, or a native runtime.
 
-This package meters usage and manages prepaid USD credits; it does not replace your AI SDK, sign-in, or checkout. It is open-source (MIT). The provider integrations are tested against fixtures, not verified with live credentials. No real money has moved.
+NCM meters usage and manages prepaid USD or token-based credits; it does not replace your AI SDK, sign-in, or checkout. It is open-source (MIT). The provider integrations are tested against fixtures, not verified with live credentials. No real money has moved.
 
-## Install the local package
+## Build and install from source
+
+This release is on GitHub. Until it is published to the npm registry as `@nuratix/ncm`,
+build a local tarball and install it into your server app:
 
 ```sh
-npm install ./nuratix-ai-credits-0.2.0.tgz pg
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f node_modules/@nuratix/ai-credits/schema.sql
+git clone https://github.com/nuratix/ncm.git
+cd ncm
+git checkout v0.3.0
+npm ci
+npm pack
 ```
 
-Use Node.js 22+ with ESM and a server-side Postgres connection. For upgrades from 0.1, apply the schema once with a migration role before deploying 0.2. The migration adds nullable policy and upstream ID columns without replacing existing wallets. Existing low-level 0.1 requests can still use the original OpenRouter settlement functions; new metered requests are locked to the original policy.
+From your server app directory, use the path to the tarball you just built:
+
+```sh
+npm install /path/to/ncm/nuratix-ncm-0.3.0.tgz pg
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f node_modules/@nuratix/ncm/schema.sql
+```
+
+Use Node.js 22+ with ESM and a server-side Postgres connection. If upgrading from
+`@nuratix/ai-credits`, update your imports and rerun the schema with a migration role.
+The migration adds token wallets without replacing existing USD balances. Legacy
+OpenRouter settlement functions remain available; pending metered requests still use
+their original pricing policy.
 
 ## Compile your server's pricing policy
 
@@ -36,7 +53,7 @@ Deploy the compiled file with your backend, outside any publicly served director
 ```js
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { Credits, ServerMeter, usdToUnits } from '@nuratix/ai-credits';
+import { Credits, ServerMeter, usdToUnits } from '@nuratix/ncm';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const credits = new Credits(pool, { markupBps: 1000 }); // 10% markup
@@ -96,3 +113,55 @@ npm pack --dry-run
 ```
 
 Use a disposable Postgres database for the tests. This package has not been published to npm.
+
+## Token-based credit wallets
+
+If your app sells or grants credits instead of charging a dollar amount per message, use
+`TokenCredits`. By default, one input or output token uses one credit. You can set
+different whole-credit weights for input and output. These are product rules, not an
+estimate of what your provider charges you. USD wallets and credit wallets are separate,
+and the Rust compiler still applies to the USD pricing policies.
+
+On upgrade, rerun `schema.sql` to add the token tables without touching existing balances.
+Use an authenticated user ID, a stable request ID, and a final usage record from the
+provider response on your **server**. Never accept counts, weights, or grant amounts from
+the browser. This example assumes an OpenAI-compatible response:
+
+```ts
+import { TokenCredits } from "@nuratix/ncm";
+
+const wallet = new TokenCredits(pool, {
+  route: "chat:openai:standard",
+  upstreamScope: "openai:primary",
+  maxInputTokens: 2_000,
+  maxOutputTokens: 500,
+  inputCreditsPerToken: 1n,
+  outputCreditsPerToken: 2n,
+});
+
+// Once per verified purchase or monthly grant (retries with the same ref are safe):
+await wallet.grant(userId, grantRef, 10_000n);
+
+const hold = await wallet.begin(userId, requestId);
+if (hold.accepted) {
+  // Your server enforces these same input/output limits at the provider.
+  const result = await callProviderWithinLimits();
+  const usage = result.usage;
+  // If final usage isn't available yet, save the upstream ID for reconciliation.
+  if (!usage) await wallet.track(userId, requestId, result.id);
+  else await wallet.complete(userId, requestId, result.id, {
+    inputTokens: usage.prompt_tokens,
+    outputTokens: usage.completion_tokens,
+  });
+}
+const { balance, reserved, available } = await wallet.balance(userId);
+```
+
+With those weights, 1,000 input tokens and 250 output tokens deduct **1,500 credits**.
+The unused reservation is returned automatically on settlement. A caller with insufficient
+credits can't start the provider call. If final usage is missing or exceeds the approved
+token limit, the request stays pending for reconciliation instead of guessing or overdrawing.
+Share the same `upstreamScope` across routes using one provider account, keep original route
+settings for pending requests, and reuse the request ID for retries.
+Pass normalized input and output totals from other providers. When billing by credits, the
+app owner still pays the provider separately and sets grant prices to cover that cost.
