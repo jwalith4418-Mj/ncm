@@ -1,0 +1,12 @@
+# Fictional rates and ceilings for local tests, NOT quotes or current provider rates.
+policy 1
+# route NAME PROVIDER ACCOUNT_SCOPE MODEL MAX_INPUT MAX_OUTPUT reported MAX_REQUEST_USD
+route openrouter-demo openrouter router.demo model/example 1000 250 reported 0.05
+route vercel-demo vercel vercel.demo model/example 1000 250 reported 0.05
+route cloudflare-demo cloudflare cloudflare.demo model/example 1000 250 reported 0.05
+route requesty-demo requesty requesty.demo model/example 1000 250 reported 0.05
+# route NAME PROVIDER ACCOUNT_SCOPE MODEL MAX_INPUT MAX_OUTPUT tokens IN OUT CACHE_READ CACHE_WRITE (USD per million tokens)
+route bedrock-demo bedrock aws.us-east-1 model-example 1000 250 tokens 1 2 0.1 1.5
+route mistral-demo mistral mistral.demo model-example 1000 250 tokens 1 2 0.1 0
+route openai-demo openai openai.demo model-example 1000 250 tokens 1 2 0.1 0
+route anthropic-demo anthropic anthropic.demo model-example 1000 250 tokens 1 2 0.1 1.5

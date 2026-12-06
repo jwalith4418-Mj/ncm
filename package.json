@@ -1,0 +1,38 @@
+{
+  "name": "@nuratix/ai-credits",
+  "version": "0.2.0",
+  "description": "Prepaid AI credits for existing Node.js apps with OpenRouter and Postgres.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "browser": "./dist/browser.js",
+      "types": "./dist/index.d.ts",
+      "node": {
+        "import": "./dist/index.js"
+      },
+      "default": "./dist/browser.js"
+    },
+    "./schema.sql": "./schema.sql"
+  },
+  "files": [
+    "dist",
+    "schema.sql",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && tsc --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext test/types.mts && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "pg": "^8.16.3",
+    "@types/pg": "^8.15.6",
+    "@types/node": "^22.0.0"
+  }
+}
