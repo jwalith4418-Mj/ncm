@@ -4,6 +4,16 @@ Server-only TypeScript/Node.js billing for an existing AI app. Postgres holds th
 
 NCM meters usage and manages prepaid USD or token-based credits; it does not replace your AI SDK, sign-in, or checkout. It is open-source (MIT). The provider integrations are tested against fixtures, not verified with live credentials. No real money has moved.
 
+## License and contributions
+
+NCM is [MIT licensed](LICENSE). You don't need to contact us or ask permission to
+self-host it, modify it, or use it commercially. Keep the copyright and license
+notices with copies or substantial portions. See [Using NCM](LICENSING.md) for details.
+
+Want to help? Read the [contributing guide](CONTRIBUTING.md), pick a
+[good first issue](https://github.com/nuratix/ncm/labels/good%20first%20issue), or
+ask a question in [Discussions](https://github.com/nuratix/ncm/discussions).
+
 ## Build and install from source
 
 This release is on GitHub. Until it is published to the npm registry as `@nuratix/ncm`,
